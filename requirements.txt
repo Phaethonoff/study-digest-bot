@@ -1,0 +1,12 @@
+# Telegram MTProto client
+telethon>=1.36.0
+
+# Official Google GenAI SDK
+google-genai>=0.1.1
+
+# Environment variables management
+python-dotenv>=1.0.0
+
+# QR code login support
+qrcode>=8.0
+pillow>=10.0.0
