@@ -346,6 +346,16 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         out = await self.press("/digest вчера", STRANGER + 1)
         self.assertTrue(out and out[0]["text"].startswith("⛔"))
 
+        # Чат публикаций: админ пишет анонимно (отправителя нет или он равен самому чату) — права владельца
+        output_chat = -1004242  # FakeClient.get_entity("@digest_channel") → id 4242
+        out = await self.say("/now@digest_test_bot", None, chat=output_chat, private=False)
+        self.assertIn("Сейчас", self.texts(out))
+        out = await self.say("/stats", output_chat, chat=output_chat, private=False)
+        self.assertIn("СТАТИСТИКА", self.texts(out))
+        # ...а обычный посторонний участник того же чата — нет
+        out = await self.say("/now", STRANGER + 2, chat=output_chat, private=False)
+        self.assertTrue(out and out[0]["text"].startswith("⛔"))
+
 
 if __name__ == "__main__":
     unittest.main()

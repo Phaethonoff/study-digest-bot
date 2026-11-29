@@ -82,10 +82,10 @@ def parse_day_lessons_for_comse26b(day_name: str, gid: str) -> List[Dict[str, st
 
         cell_text = ""
         # Если есть индивидуальная запись для B — берем ее
-        if raw_b and raw_b != "LUNCH" and raw_b != "COMSE-26 B group":
+        if raw_b and "LUNCH" not in raw_b.upper() and raw_b != "COMSE-26 B group":
             cell_text = raw_b
         # Иначе проверяем потоковые общие лекции из строки A
-        elif raw_a and raw_a != "LUNCH":
+        elif raw_a and "LUNCH" not in raw_a.upper():
             a_upper = raw_a.upper()
             stream_keywords = [
                 "RUSSIAN", "РУССК", "CALCULUS", "МАТАН", "LINEAR ALGEBRA", "ЛИНАЛ",

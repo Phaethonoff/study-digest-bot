@@ -17,8 +17,8 @@ import logging
 import os
 import re
 import uuid
-from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import date, datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from calendar_helper import create_gcal_link
 from timeutil import BISHKEK_TZ, atomic_write_json, read_json
@@ -28,6 +28,10 @@ logger = logging.getLogger("Deadlines")
 DEADLINES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deadlines.json")
 
 KINDS = ["homework", "lab", "quiz", "midterm", "final", "project", "other"]
+SUBJECT_KEYS = ["matan", "linal", "java", "cs", "english", "geo", "pe", "manas", "russian", "other"]
+# lesson — срок «к паре»: точное время начала пары бот берёт из расписания сам;
+# exact — названо конкретное время; end_of_day — только день (до 23:59).
+DUE_TYPES = ["lesson", "exact", "end_of_day"]
 EXAM_KINDS = {"quiz", "midterm", "final"}
 KIND_LABELS = {
     "homework": "📝 ДЗ", "lab": "🧪 Лаба", "quiz": "❓ Квиз", "midterm": "📌 Мидтерм",
@@ -50,13 +54,17 @@ EXTRACTION_SCHEMA: Dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "subject": {"type": "string", "description": "Предмет, коротко: Java, Calculus, Linear Algebra..."},
+                    "subject_key": {"type": "string", "enum": SUBJECT_KEYS,
+                                    "description": "Ключ предмета: matan=Calculus, linal=Linear Algebra, java, cs=Intro to Eng & CS, english, geo, pe, manas, russian; иначе other."},
                     "title": {"type": "string", "description": "Суть задания одной строкой."},
                     "due": {"type": "string", "description": "Срок по Бишкеку: YYYY-MM-DDTHH:MM, или YYYY-MM-DD, если время не указано."},
+                    "due_type": {"type": "string", "enum": DUE_TYPES,
+                                 "description": "lesson — сдать к паре / на паре / контрольная на паре (в due — дата этой пары); exact — названо точное время (например «до 23:59», «до 14:00»); end_of_day — только день, без времени и без привязки к паре."},
                     "kind": {"type": "string", "enum": KINDS},
                     "link": {"type": "string", "description": "URL исходного сообщения из поля «Ссылка»."},
                     "details": {"type": "string", "description": "Важные детали: формат сдачи, аудитория, номера задач."},
                 },
-                "required": ["subject", "title", "due", "kind", "link"],
+                "required": ["subject", "subject_key", "title", "due", "due_type", "kind", "link"],
             },
         },
         "updates": {
@@ -67,6 +75,7 @@ EXTRACTION_SCHEMA: Dict[str, Any] = {
                 "properties": {
                     "id": {"type": "string", "description": "id известного дедлайна из списка."},
                     "due": {"type": "string"},
+                    "due_type": {"type": "string", "enum": DUE_TYPES},
                     "title": {"type": "string"},
                     "details": {"type": "string"},
                     "cancelled": {"type": "boolean"},
@@ -89,6 +98,11 @@ EXTRACTION_SYSTEM_PROMPT = """Ты извлекаешь учебные дедл�
 1. Не дублируй: если задание уже есть в списке известных, не добавляй его в "new"; если срок или суть изменились — добавь в "updates".
 2. Срок пиши по времени Бишкека: YYYY-MM-DDTHH:MM. Если время не названо — только дату YYYY-MM-DD.
 3. «К следующей паре», «к пятнице», «через неделю», «до завтра» — вычисли дату от даты сообщения (она указана в каждой строке), используя расписание группы. «До завтра» и «к следующей паре» по предмету — это день следующей пары этого предмета или следующий день.
+3а. ТИП СРОКА (due_type) — обязательно:
+   - "lesson": сдать/показать/рассказать к паре или на паре, контрольная или тест на паре, «к следующему уроку», «на следующей паре», а также «до завтра»/«к понедельнику», если речь о домашке к уроку этого предмета. В "due" поставь ДАТУ этой пары, время не придумывай — бот сам подставит начало пары из расписания.
+   - "exact": в сообщении прямо названо время («до 23:59», «до 14:00», «до 9 вечера»).
+   - "end_of_day": есть только день без времени и без привязки к паре (например, сдача в OCS «до пятницы»).
+   НЕ подставляй 08:00 или другое время «на глаз»: если время не названо — это "lesson" или "end_of_day".
 4. Пропускай болтовню, мемы и задания без срока, которые невозможно привязать к дате.
 5. "link" — ровно URL из поля «Ссылка» сообщения, откуда взято задание (для задания из переписки — сообщение, где оно впервые названо).
 6. Пиши по-русски, коротко; названия предметов можно оставлять на английском.
@@ -170,11 +184,34 @@ class DeadlineStore:
         return None
 
     # ------------------------------------------------------------------ изменения
-    def apply_extraction(self, result: Dict[str, Any], now: datetime, source: str = "") -> Dict[str, int]:
-        """Применяет ответ Gemini. Возвращает счётчики {'added', 'updated', 'cancelled', 'skipped'}."""
+    def apply_extraction(
+        self,
+        result: Dict[str, Any],
+        now: datetime,
+        source: str = "",
+        lesson_resolver: Optional[Callable[[Optional[str], str, date, datetime], Optional[datetime]]] = None,
+    ) -> Dict[str, int]:
+        """
+        Применяет ответ Gemini. Возвращает счётчики {'added', 'updated', 'cancelled', 'skipped'}.
+        lesson_resolver(subject_key, subject_text, day, not_before) → начало пары предмета: для сроков
+        «к паре» (due_type=lesson) время берётся из расписания, а не из ответа модели.
+        """
         counts = {"added": 0, "updated": 0, "cancelled": 0, "skipped": 0}
         now_iso = now.isoformat()
         by_id = {it["id"]: it for it in self.items}
+
+        def resolve(entry: Dict[str, Any], parsed: Tuple[datetime, bool], subject: str) -> Tuple[datetime, bool, str]:
+            due, all_day = parsed
+            due_type = entry.get("due_type") if entry.get("due_type") in DUE_TYPES else ""
+            if due_type == "lesson" and lesson_resolver:
+                key = entry.get("subject_key") if entry.get("subject_key") in SUBJECT_KEYS[:-1] else None
+                start = lesson_resolver(key, subject, due.date(), now)
+                if start:
+                    return start, False, "lesson"
+                logger.info("Не нашёл пару для «%s» на %s — оставляю срок как есть", subject, due.date())
+            if due_type == "end_of_day":
+                return due.replace(hour=23, minute=59), True, due_type
+            return due, all_day, due_type
 
         for upd in result.get("updates") or []:
             it = by_id.get(str(upd.get("id", "")))
@@ -190,10 +227,15 @@ class DeadlineStore:
             changed = False
             if upd.get("due"):
                 parsed = parse_due(upd["due"])
-                if parsed and parsed[0].isoformat() != it["due"]:
-                    it["due"], it["all_day"] = parsed[0].isoformat(), parsed[1]
-                    it["reminded"] = []  # новый срок — напоминания заново
-                    changed = True
+                if parsed:
+                    entry = dict(upd, subject_key=it.get("subject_key"))
+                    new_due, new_all_day, due_type = resolve(entry, parsed, it["subject"])
+                    if new_due.isoformat() != it["due"]:
+                        it["due"], it["all_day"] = new_due.isoformat(), new_all_day
+                        if due_type:
+                            it["due_type"] = due_type
+                        it["reminded"] = []  # новый срок — напоминания заново
+                        changed = True
             for field in ("title", "details", "link"):
                 if upd.get(field) and upd[field] != it.get(field):
                     it[field] = upd[field]
@@ -209,7 +251,7 @@ class DeadlineStore:
             if not parsed or not subject or not title:
                 counts["skipped"] += 1
                 continue
-            due, all_day = parsed
+            due, all_day, due_type = resolve(new, parsed, subject)
             # Защита от галлюцинаций: срок должен быть разумно близко к сегодняшнему дню
             if due < now - timedelta(days=14) or due > now + timedelta(days=200):
                 counts["skipped"] += 1
@@ -225,7 +267,8 @@ class DeadlineStore:
             item = {
                 "id": uuid.uuid4().hex[:8],
                 "subject": subject, "title": title,
-                "due": due.isoformat(), "all_day": all_day, "kind": kind,
+                "subject_key": new.get("subject_key") if new.get("subject_key") in SUBJECT_KEYS else "other",
+                "due": due.isoformat(), "all_day": all_day, "due_type": due_type, "kind": kind,
                 "link": (new.get("link") or "").strip(),
                 "details": (new.get("details") or "").strip(),
                 "source": source, "status": "active",

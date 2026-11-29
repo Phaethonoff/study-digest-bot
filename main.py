@@ -60,6 +60,8 @@ from schedule_data import (
     find_subject_and_postfix,
     get_next_lesson_info,
     get_now_text,
+    lesson_start,
+    subject_key_for,
     extract_group,
     get_all_commands_menu,
     get_guide_text,
@@ -1461,6 +1463,16 @@ def _parse_json_reply(text: str) -> Dict[str, Any]:
     return json.loads(text) if text else {"new": [], "updates": []}
 
 
+def resolve_lesson_due(subject_key, subject_text, day, not_before=None):
+    """
+    Срок «к паре»: начало первой пары предмета в этот день по расписанию (Google Sheets),
+    а если в этот день пары нет — ближайшей следующей. Ключ предмета берётся из ответа модели,
+    а если его нет — по названию предмета.
+    """
+    key = subject_key or subject_key_for(subject_text)
+    return lesson_start(key, day)
+
+
 async def run_deadline_extraction(
     client: TelegramClient,
     config: Config,
@@ -1519,7 +1531,7 @@ async def run_deadline_extraction(
                 result = _parse_json_reply(reply)
             except ValueError as e:
                 raise RuntimeError(f"Gemini вернул некорректный JSON дедлайнов: {e}") from e
-            counts.update(store.apply_extraction(result, now, source="auto"))
+            counts.update(store.apply_extraction(result, now, source="auto", lesson_resolver=resolve_lesson_due))
             logger.info(
                 "📚 Дедлайны: +%d новых, %d изменено, %d отменено (сообщений: %d, отброшено старых: %d)",
                 counts["added"], counts["updated"], counts["cancelled"], len(messages), dropped,
@@ -2001,7 +2013,14 @@ async def run_listener(client: TelegramClient, config: Config) -> None:
         # ПРОВЕРКА ДОСТУПА: посторонним не отвечаем (отказ — не чаще раза в час на человека).
         # Группа заметок — личное пространство владельца, там действуют права владельца.
         sender_id = getattr(event, "sender_id", None)
-        owner_level = trusted or str(event.chat_id) in NOTES_CHAT_IDS or access.is_owner(sender_id)
+        # В чате публикаций админ пишет анонимно (от имени чата): отправителя нет или он равен самому чату.
+        # Писать так может только админ — считаем это владельцем. Обычные участники проходят обычную проверку.
+        anonymous_admin_in_output = (
+            event.chat_id in dest_chat_ids and (sender_id is None or sender_id in dest_chat_ids)
+        )
+        owner_level = (
+            trusted or str(event.chat_id) in NOTES_CHAT_IDS or access.is_owner(sender_id) or anonymous_admin_in_output
+        )
         if not owner_level and not await access.is_allowed(sender_id):
             logger.info("⛔ Отказ в доступе: пользователь %s, чат %s, команда '%s'", sender_id, event.chat_id, text[:40])
             if access.should_notify_denied(sender_id):

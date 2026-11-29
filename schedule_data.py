@@ -5,12 +5,14 @@
 Имена преподавателей хранятся вне репозитория, в teachers.json (образец: teachers.example.json).
 По умолчанию используется подгруппа COMSE-26B.
 """
-from datetime import datetime
+from datetime import date as date_cls, datetime, timedelta
 from typing import Optional, Tuple, Dict, Any, List
 import difflib
 import json
 import os
 import re
+
+from timeutil import BISHKEK_TZ
 
 # Имена преподавателей не лежат в git: они в teachers.json рядом с ботом
 # (файл в .gitignore, образец ключей: teachers.example.json). Без файла поля пустые.
@@ -454,6 +456,8 @@ def get_day_lessons(
         start = times[0][0] * 60 + times[0][1]
         twin = by_start.get(start)
         subject_low = (item.get("subject") or "").lower()
+        if "lunch" in subject_low or "обед" in subject_low:
+            continue  # «LUNCH TIME» в таблице — перерыв, а не пара
         default_len = 40 if ("advisor" in subject_low or "куратор" in subject_low) else DEFAULT_LESSON_MINUTES
         end = twin["end"] if twin else start + default_len
         time_str = twin["time"] if twin else f"{_fmt_hm(start)}–{_fmt_hm(end)}"
@@ -465,6 +469,59 @@ def get_day_lessons(
         })
     lessons.sort(key=lambda l: l["start"])
     return lessons, "sheets"
+
+
+# Как узнать предмет по названию пары в таблице или по названию предмета в дедлайне.
+# Ключи совпадают с командами карточек (/matan, /linal...).
+SUBJECT_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "matan": ("calculus", "матан", "математ"),
+    "linal": ("linear", "линал", "алгебр"),
+    "java": ("java", "джава", "programming language", "ооп"),
+    "cs": ("introduction", "intro", "eng & cs", "интро"),
+    "english": ("english", "англ"),
+    "geo": ("geograph", "географ"),
+    "pe": ("physical", "физкульт", "физра"),
+    "manas": ("manas", "манас"),
+    "russian": ("russian", "русск"),
+}
+
+
+def subject_key_for(text: str) -> Optional[str]:
+    """'CALCULUS I' → 'matan', 'Linear Algebra' → 'linal', 'Russian language' → 'russian'; иначе None."""
+    low = (text or "").lower()
+    for key, words in SUBJECT_KEYWORDS.items():
+        if any(w in low for w in words):
+            return key
+    return None
+
+
+def lesson_start(
+    subject_key: Optional[str],
+    day: date_cls,
+    not_before: Optional[datetime] = None,
+    search_days: int = 7,
+    live: Optional[Dict[str, Any]] = None,
+) -> Optional[datetime]:
+    """
+    Начало пары предмета в указанный день (время Бишкека). Если в этот день пары нет
+    (или она уже началась раньше not_before) — ближайшая следующая пара в пределах search_days.
+    Нужна, чтобы срок «к паре» был точным временем начала пары, а не догадкой модели.
+    """
+    if not subject_key or subject_key not in SUBJECT_KEYWORDS:
+        return None
+    if live is None:
+        live, _ = load_live_schedule()
+    for offset in range(search_days + 1):
+        current = day + timedelta(days=offset)
+        lessons, _ = get_day_lessons(current.weekday(), live)
+        for lesson in lessons:
+            if subject_key_for(lesson["subject"]) != subject_key:
+                continue
+            start = datetime(current.year, current.month, current.day,
+                             lesson["start"] // 60, lesson["start"] % 60, tzinfo=BISHKEK_TZ)
+            if not_before is None or start > not_before:
+                return start
+    return None
 
 
 def _schedule_footer(source: str, last_check: Optional[str], group: str = "B") -> str:
