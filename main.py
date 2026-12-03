@@ -37,6 +37,7 @@ from telethon.tl.types import (
 )
 
 import deadlines as dl
+import server_triggers
 from access_control import AccessControl, parse_id_list
 from ai_engine import (
     DEFAULT_MAX_INPUT_TOKENS,
@@ -188,6 +189,7 @@ def parse_subject_chats(raw: str) -> List[Tuple[str, str]]:
 VOICE_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_cache.json")
 VOICE_KINDS = {"notes", "hw", "comse"}   # где расшифровываем голосовые (в студчате — нет, слишком много)
 VOICE_MAX_SECONDS = 600                  # длиннее 10 минут не расшифровываем
+VOICE_MAX_BYTES = 20 * 1024 * 1024       # файл скачивается в память целиком: больше 20 МБ не берём
 VOICE_PER_CHAT_LIMIT = 15                # максимум новых расшифровок на чат за один сбор
 VOICE_PREFIX = "🎙 Расшифровка"          # префикс ответа бота (такие ответы не дублируются в сводках)
 _voice_cache: Optional[Dict[str, str]] = None
@@ -267,9 +269,14 @@ async def transcribe_voice(client: TelegramClient, msg: Any) -> Optional[str]:
     if duration > VOICE_MAX_SECONDS:
         logger.info("Голосовое %s слишком длинное (%d сек), пропускаю", key, duration)
         return None
+    doc = msg.voice or msg.video_note or msg.audio
+    size = int(getattr(doc, "size", 0) or 0)
+    if size > VOICE_MAX_BYTES or (duration <= 0 and not size):
+        logger.info("Аудио %s пропускаю: %.1f МБ, %d сек", key, size / 1048576, duration)
+        return None
 
     try:
-        data = await client.download_media(msg, file=bytes)
+        data = await client.download_media(doc, file=bytes)
     except Exception as e:
         logger.warning("Не удалось скачать голосовое %s: %s", key, e)
         return None
@@ -871,7 +878,7 @@ class TelegramCollector:
                 if msg.photo and not getattr(msg, "sticker", None):
                     if len(combined_photos) < max_photos and chat_photos_count < photos_per_chat:
                         try:
-                            photo_bytes = await self.client.download_media(msg, file=bytes)
+                            photo_bytes = await self.client.download_media(msg.photo, file=bytes)
                             if photo_bytes:
                                 mime = getattr(msg.file, "mime_type", "image/jpeg") or "image/jpeg"
                                 combined_photos.append({
@@ -1630,6 +1637,28 @@ def _parse_times_env(raw: Optional[str], default: str) -> List[str]:
     return times or _parse_times_env(default, default)
 
 
+async def process_server_triggers(
+    data_client: TelegramClient,
+    config: Config,
+    store: dl.DeadlineStore,
+    report: Optional[Any] = None,
+    trigger_dir: str = server_triggers.TRIGGER_DIR,
+) -> List[Dict[str, Any]]:
+    """Выполняет команды из файлов в triggers/ (hw, hw_rescan). В чаты ничего не отправляет."""
+    results = []
+    for command, rescan_days in server_triggers.take_triggers(trigger_dir):
+        started = bishkek_now().isoformat(timespec="seconds")
+        logger.info("📥 Локальная команда с сервера: %s%s", command, f" ({rescan_days} дн.)" if rescan_days else "")
+        try:
+            counts = await run_deadline_extraction(data_client, config, store, rescan_days=rescan_days)
+            results.append(server_triggers.write_result(command, started, counts=counts, trigger_dir=trigger_dir))
+        except Exception as e:
+            results.append(server_triggers.write_result(command, started, error=str(e), trigger_dir=trigger_dir))
+            if report:
+                await report("extraction", f"Ошибка локальной команды {command}: {e}")
+    return results
+
+
 async def schedule_watcher_loop(
     poster_client: TelegramClient,
     output_chat: Union[int, str],
@@ -1643,7 +1672,7 @@ async def schedule_watcher_loop(
     - сбор дедлайнов из новых сообщений (DEADLINE_SCAN_TIMES, по умолчанию 07:20, 12:00, 16:00, 20:00, 22:30);
     - 07:30 — утренний брифинг в канал;
     - 07:00, 07:45, 09:15, 10:45, 13:00 — проверка Google Sheets;
-    - каждые 25 секунд — напоминания о дедлайнах (за сутки и за 3 часа, кроме 23:00–07:00).
+    - каждые 25 секунд — локальные команды из triggers/ и напоминания о дедлайнах (за сутки и за 3 часа, кроме 23:00–07:00).
     """
     scan_times = _parse_times_env(os.getenv("DEADLINE_SCAN_TIMES"), DEFAULT_DEADLINE_SCAN_TIMES)
     logger.info(
@@ -1707,7 +1736,10 @@ async def schedule_watcher_loop(
                     else:
                         logger.info("Проверка Google Sheets (%s): без изменений.", slot)
 
-            # 4. Напоминания о дедлайнах
+            # 4. Локальные команды с сервера (файлы в triggers/, см. server_triggers.py)
+            await process_server_triggers(data_client, config, store, report)
+
+            # 5. Напоминания о дедлайнах
             for item, tag in store.due_reminders(bishkek_now()):
                 try:
                     await TelegramDispatcher.send_digest(poster_client, dl.render_reminder(item, tag, bishkek_now()), output_chat)

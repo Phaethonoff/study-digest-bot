@@ -51,3 +51,6 @@ SERVER_GUIDE.md
 
 # Имена преподавателей (образец ключей — teachers.example.json)
 teachers.json
+
+# Local server commands for the running bot (see server_triggers.py)
+triggers/
